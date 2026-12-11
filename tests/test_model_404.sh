@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test 404 handling and model list response
+# Test 404 handling: an unknown model is an Anthropic-format not_found_error that lists the models
 
 PROXY_URL="${PROXY_URL:-http://127.0.0.1:8080}"
 
@@ -13,33 +13,35 @@ echo ""
 # Request a model that definitely doesn't exist
 PAYLOAD='{"model":"definitely-not-a-real-model-12345","messages":[{"role":"user","content":"test"}],"max_tokens":50,"stream":true}'
 
-response=$(curl -s -N "$PROXY_URL/v1/messages" \
+body_file=$(mktemp)
+status=$(curl -s -o "$body_file" -w '%{http_code}' "$PROXY_URL/v1/messages" \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer test' \
-  -d "$PAYLOAD" 2>&1 | head -50)
+  -d "$PAYLOAD")
+response=$(cat "$body_file")
+rm -f "$body_file"
 
-echo "📥 Response received:"
+echo "📥 Response received (HTTP $status):"
 echo ""
 
-# Check for proper Claude SSE format
-if echo "$response" | grep -q "message_start"; then
-  echo "✅ Contains message_start event"
+if [ "$status" = "404" ]; then
+  echo "✅ HTTP status is 404"
 else
-  echo "❌ Missing message_start event"
+  echo "❌ Expected HTTP 404, got $status"
   exit 1
 fi
 
-if echo "$response" | grep -q "content_block_start"; then
-  echo "✅ Contains content_block_start event"
+if echo "$response" | grep -q '"type":"error"'; then
+  echo "✅ Anthropic error envelope"
 else
-  echo "❌ Missing content_block_start event"
+  echo "❌ Missing Anthropic error envelope"
   exit 1
 fi
 
-if echo "$response" | grep -q "content_block_delta"; then
-  echo "✅ Contains content_block_delta event"
+if echo "$response" | grep -q '"not_found_error"'; then
+  echo "✅ Error type is not_found_error"
 else
-  echo "❌ Missing content_block_delta event"
+  echo "❌ Error type is not not_found_error"
   exit 1
 fi
 
@@ -51,14 +53,6 @@ else
   exit 1
 fi
 
-# Check for categorization
-if echo "$response" | grep -qE "(FREE|REASONING|STANDARD)"; then
-  echo "✅ Models are categorized"
-else
-  echo "❌ Model categorization missing"
-  exit 1
-fi
-
 # Check for helpful instructions
 if echo "$response" | grep -q "/model"; then
   echo "✅ Contains model switching instructions"
@@ -67,17 +61,11 @@ else
   exit 1
 fi
 
-if echo "$response" | grep -q "message_stop"; then
-  echo "✅ Contains message_stop event"
-else
-  echo "❌ Missing message_stop event"
+if echo "$response" | grep -q "message_start"; then
+  echo "❌ Error was sent as a message stream"
   exit 1
 fi
 
 echo ""
 echo "✅ All 404 handling checks passed!"
 echo ""
-echo "Sample response preview:"
-echo "$response" | grep "text_delta" | head -3
-echo ""
-

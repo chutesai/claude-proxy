@@ -32,10 +32,12 @@ fn anthropic_error_type(status: StatusCode) -> &'static str {
     match status {
         StatusCode::BAD_REQUEST => "invalid_request_error",
         StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::PAYMENT_REQUIRED => "billing_error",
         StatusCode::FORBIDDEN => "permission_error",
         StatusCode::NOT_FOUND => "not_found_error",
         StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
         StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        StatusCode::GATEWAY_TIMEOUT => "timeout_error",
         StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
         _ if status.is_server_error() => "api_error",
         _ => "invalid_request_error",
@@ -61,18 +63,14 @@ fn build_error_json_response(status: StatusCode, error_type: &str, message: &str
     (status, headers, axum::Json(body)).into_response()
 }
 
-fn maybe_error_response(
-    client_wants_stream: bool,
+/// Anthropic-format error for a failure before any stream starts. Streaming requests get the
+/// same HTTP status and JSON body as non-streaming ones, as from the Anthropic API.
+fn error_response(
     status: StatusCode,
-    fallback_code: &'static str,
     error_type: &'static str,
     message: &'static str,
 ) -> Result<Response, (StatusCode, &'static str)> {
-    if client_wants_stream {
-        Err((status, fallback_code))
-    } else {
-        Ok(build_error_json_response(status, error_type, message))
-    }
+    Ok(build_error_json_response(status, error_type, message))
 }
 
 /// Build SSE response headers
@@ -134,6 +132,8 @@ fn content_uses_cache_control(content: &Value) -> bool {
 
 fn extract_backend_error_message(raw: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        // OpenAI-style {"error": {"message": ...}}, or the backend's own
+        // {"detail": "..."} and {"error": "..."}.
         if let Some(message) = parsed
             .get("error")
             .and_then(|err| {
@@ -142,6 +142,8 @@ fn extract_backend_error_message(raw: &str) -> String {
                     .and_then(|value| value.as_str())
             })
             .or_else(|| parsed.get("message").and_then(|value| value.as_str()))
+            .or_else(|| parsed.get("detail").and_then(|value| value.as_str()))
+            .or_else(|| parsed.get("error").and_then(|value| value.as_str()))
         {
             let message = message.trim();
             if !message.is_empty() {
@@ -800,6 +802,21 @@ async fn process_backend_sse_payload(
         return StreamPayloadOutcome::ClientDisconnected;
     }
 
+    // With include_usage the usage arrives in a final chunk with empty choices.
+    if let Some(usage) = &chunk.usage {
+        if let Some(prompt_tokens) = usage.prompt_tokens {
+            log::debug!("📊 Backend reported prompt tokens: {}", prompt_tokens);
+        }
+        if let Some(completion_tokens) = usage.completion_tokens {
+            state.output_token_count = completion_tokens;
+            state.backend_reported_usage = true;
+            log::debug!(
+                "📊 Backend reported completion tokens: {}",
+                completion_tokens
+            );
+        }
+    }
+
     if chunk.choices.is_empty() {
         log::debug!("⚠️  Chunk has no choices, skipping");
         return StreamPayloadOutcome::Continue;
@@ -814,20 +831,6 @@ async fn process_backend_sse_payload(
             reason,
             state.final_stop_reason
         );
-    }
-
-    if let Some(usage) = &chunk.usage {
-        if let Some(prompt_tokens) = usage.prompt_tokens {
-            log::debug!("📊 Backend reported prompt tokens: {}", prompt_tokens);
-        }
-        if let Some(completion_tokens) = usage.completion_tokens {
-            state.output_token_count = completion_tokens;
-            state.backend_reported_usage = true;
-            log::debug!(
-                "📊 Backend reported completion tokens: {}",
-                completion_tokens
-            );
-        }
     }
 
     if let Some(message) = &choice.message {
@@ -888,10 +891,8 @@ pub async fn messages(
         let mut cb = app.circuit_breaker.write().await;
         if !cb.should_allow_request() {
             log::error!("🔴 Circuit breaker is open - rejecting request");
-            return maybe_error_response(
-                client_wants_stream,
+            return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "backend_unavailable_circuit_open",
                 "overloaded_error",
                 "Backend temporarily unavailable. Please retry shortly.",
             );
@@ -901,10 +902,8 @@ pub async fn messages(
     // Request validation
     if cr.messages.is_empty() {
         log::warn!("❌ Validation failed: empty messages");
-        return maybe_error_response(
-            client_wants_stream,
+        return error_response(
             StatusCode::BAD_REQUEST,
-            "empty_messages",
             "invalid_request_error",
             "messages must not be empty",
         );
@@ -915,10 +914,8 @@ pub async fn messages(
             "❌ Validation failed: too many messages ({})",
             cr.messages.len()
         );
-        return maybe_error_response(
-            client_wants_stream,
+        return error_response(
             StatusCode::BAD_REQUEST,
-            "too_many_messages",
             "invalid_request_error",
             "request exceeds the maximum number of messages",
         );
@@ -942,10 +939,8 @@ pub async fn messages(
             "❌ Validation failed: content too large ({} bytes)",
             total_content_size
         );
-        return maybe_error_response(
-            client_wants_stream,
+        return error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "content_too_large",
             "request_too_large",
             "request content exceeds the maximum allowed size",
         );
@@ -958,10 +953,8 @@ pub async fn messages(
                 "❌ Validation failed: max_tokens out of range ({})",
                 max_tokens
             );
-            return maybe_error_response(
-                client_wants_stream,
+            return error_response(
                 StatusCode::BAD_REQUEST,
-                "invalid_max_tokens",
                 "invalid_request_error",
                 "max_tokens is outside the supported range",
             );
@@ -979,10 +972,8 @@ pub async fn messages(
                 "❌ Validation failed: system prompt too large ({} bytes)",
                 system_size
             );
-            return maybe_error_response(
-                client_wants_stream,
+            return error_response(
                 StatusCode::BAD_REQUEST,
-                "system_prompt_too_large",
                 "invalid_request_error",
                 "system prompt exceeds the maximum allowed size",
             );
@@ -1404,10 +1395,8 @@ pub async fn messages(
 
     if msgs.is_empty() {
         log::error!("❌ No messages remaining after conversion!");
-        return maybe_error_response(
-            client_wants_stream,
+        return error_response(
             StatusCode::BAD_REQUEST,
-            "no_messages",
             "invalid_request_error",
             "no usable messages remained after request normalization",
         );
@@ -1451,6 +1440,8 @@ pub async fn messages(
         parallel_tool_calls,
         metadata: cr.metadata,
         stream: client_wants_stream,
+        // Ask for the final usage chunk (OpenAI semantics); message_delta reports it.
+        stream_options: client_wants_stream.then(|| json!({ "include_usage": true })),
     };
 
     let mut req = app
@@ -1458,12 +1449,23 @@ pub async fn messages(
         .post(&app.backend_url)
         .header("content-type", "application/json");
 
-    // Forward client headers, skipping hop-by-hop and headers we set ourselves
+    // Forward client headers, skipping hop-by-hop and headers we set ourselves.
+    // The client's key (Authorization or x-api-key) is sent as one Bearer header below.
     for (name, value) in headers.iter() {
         match name.as_str() {
-            "host" | "connection" | "keep-alive" | "transfer-encoding" | "upgrade"
-            | "proxy-authenticate" | "proxy-authorization" | "te" | "trailers"
-            | "content-type" | "content-length" => {}
+            "host"
+            | "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "upgrade"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "content-type"
+            | "content-length"
+            | "authorization"
+            | "x-api-key" => {}
             _ => {
                 req = req.header(name, value);
             }
@@ -1478,21 +1480,18 @@ pub async fn messages(
     if let Some(key) = &client_key {
         if key.contains("sk-ant-") {
             log::warn!("❌ Anthropic OAuth tokens (sk-ant-*) are not supported - use backend-compatible key (cpk_*)");
-            return maybe_error_response(
-                client_wants_stream,
+            return error_response(
                 StatusCode::UNAUTHORIZED,
-                "invalid_auth_token",
                 "authentication_error",
                 "Anthropic OAuth tokens are not supported; use a backend-compatible API key",
             );
         }
         log::info!("🔄 Auth: Forwarding client key to backend");
+        req = req.bearer_auth(key);
     } else {
         log::warn!("❌ No client API key provided");
-        return maybe_error_response(
-            client_wants_stream,
+        return error_response(
             StatusCode::UNAUTHORIZED,
-            "missing_api_key",
             "authentication_error",
             "missing API key",
         );
@@ -1549,10 +1548,6 @@ pub async fn messages(
                 }
             });
 
-            if client_wants_stream {
-                return Err((StatusCode::BAD_GATEWAY, "backend_unavailable"));
-            }
-
             return Ok(build_error_json_response(
                 StatusCode::BAD_GATEWAY,
                 "api_error",
@@ -1585,13 +1580,16 @@ pub async fn messages(
     }
 
     if !status.is_success() {
-        // Record circuit breaker failure
-        tokio::spawn({
-            let cb = app.circuit_breaker.clone();
-            async move {
-                cb.write().await.record_failure();
-            }
-        });
+        // Only backend failures count towards the circuit breaker. A client error (bad key,
+        // unknown model, balance, per-user rate limit) says nothing about backend health.
+        if status.is_server_error() {
+            tokio::spawn({
+                let cb = app.circuit_breaker.clone();
+                async move {
+                    cb.write().await.record_failure();
+                }
+            });
+        }
 
         // Read error response body
         let error_body = res
@@ -1606,94 +1604,25 @@ pub async fn messages(
             error_body
         );
 
-        // If 404, return synthetic Claude-like SSE with model list
+        // Errors before the stream starts keep the backend's HTTP status, in the Anthropic
+        // error format, for streaming and non-streaming requests alike. Clients retry
+        // 429/5xx and surface the rest.
+        let mut message = extract_backend_error_message(&error_body);
         if status == StatusCode::NOT_FOUND {
             let models = get_available_models(&app).await;
             if !models.is_empty() {
                 log::info!(
-                    "💡 Model '{}' not found - sending model list to user",
+                    "💡 Model '{}' not found - listing available models in the error",
                     backend_model_for_error
                 );
-                let content = build_model_list_content(&backend_model_for_error, &models);
-
-                if client_wants_stream {
-                    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(SSE_CHANNEL_BUFFER_SIZE);
-                    let model_name = backend_model_for_error.clone();
-                    tokio::spawn(async move {
-                        crate::services::send_synthetic_text_response(
-                            &tx,
-                            &model_name,
-                            &content,
-                            "end_turn",
-                            input_token_count,
-                            50,
-                        )
-                        .await;
-                    });
-                    return Ok(into_sse_response(rx));
-                } else {
-                    return Ok(build_non_streaming_response(
-                        &backend_model_for_error,
-                        vec![json!({"type": "text", "text": content})],
-                        "end_turn",
-                        input_token_count,
-                        50,
-                    ));
-                }
+                message = build_model_list_content(&backend_model_for_error, &models);
             }
         }
-
-        // For retryable errors (rate limits, server errors), pass through HTTP status
-        // so Claude Code can retry automatically
-        if matches!(
+        return Ok(build_error_json_response(
             status,
-            StatusCode::TOO_MANY_REQUESTS |  // 429
-            StatusCode::INTERNAL_SERVER_ERROR |  // 500
-            StatusCode::BAD_GATEWAY |  // 502
-            StatusCode::SERVICE_UNAVAILABLE |  // 503
-            StatusCode::GATEWAY_TIMEOUT // 504
-        ) {
-            log::info!(
-                "⚠️  Returning retryable error status {} for automatic retry",
-                status
-            );
-            if client_wants_stream {
-                return Err((status, "backend_error_retryable"));
-            }
-
-            let message = extract_backend_error_message(&error_body);
-            return Ok(build_error_json_response(
-                status,
-                anthropic_error_type(status),
-                &message,
-            ));
-        }
-
-        let model_name = backend_model_for_error.clone();
-
-        if client_wants_stream {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
-            let error_msg = format_backend_error(&error_body, &error_body);
-            tokio::spawn(async move {
-                crate::services::send_synthetic_text_response(
-                    &tx,
-                    &model_name,
-                    &error_msg,
-                    "error",
-                    input_token_count,
-                    0,
-                )
-                .await;
-            });
-            return Ok(into_sse_response(rx));
-        } else {
-            let message = extract_backend_error_message(&error_body);
-            return Ok(build_error_json_response(
-                status,
-                anthropic_error_type(status),
-                &message,
-            ));
-        }
+            anthropic_error_type(status),
+            &message,
+        ));
     }
 
     log::info!("✅ Backend responded successfully ({})", status);
@@ -2650,7 +2579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_messages_streaming_missing_model_returns_synthetic_response() {
+    async fn test_messages_streaming_missing_model_returns_not_found_error() {
         let app = test_app(spawn_mock_backend().await, false);
         let request = request_from_value(json!({
             "model": "missing-model",
@@ -2662,15 +2591,19 @@ mod tests {
         let response = messages(State(app), auth_headers(), axum::Json(request))
             .await
             .unwrap();
-        let (_, body) = response_text(response).await;
+        let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
 
-        assert!(body.contains("Model `missing-model` not found"));
-        assert!(body.contains("zai-org/GLM-4.5-Air"));
-        assert!(body.contains("event: message_stop"));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "not_found_error");
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Model `missing-model` not found"));
+        assert!(message.contains("zai-org/GLM-4.5-Air"));
     }
 
     #[tokio::test]
-    async fn test_messages_non_streaming_missing_model_returns_model_list_message() {
+    async fn test_messages_non_streaming_missing_model_returns_not_found_error() {
         let app = test_app(spawn_mock_backend().await, false);
         let request = request_from_value(json!({
             "model": "missing-model",
@@ -2685,9 +2618,9 @@ mod tests {
         let (status, body) = response_text(response).await;
         let parsed: Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(parsed["type"], "message");
-        assert!(parsed["content"][0]["text"]
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(parsed["error"]["type"], "not_found_error");
+        assert!(parsed["error"]["message"]
             .as_str()
             .unwrap()
             .contains("Model `missing-model` not found"));
@@ -2756,7 +2689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_messages_streaming_connection_failure_returns_bad_gateway_tuple() {
+    async fn test_messages_streaming_connection_failure_returns_json_error() {
         let app = test_app(unused_backend_url().await, false);
         let request = request_from_value(json!({
             "model": "zai-org/GLM-4.5-Air",
@@ -2765,11 +2698,14 @@ mod tests {
             "stream": true
         }));
 
-        let error = messages(State(app), auth_headers(), axum::Json(request))
+        let response = messages(State(app), auth_headers(), axum::Json(request))
             .await
-            .unwrap_err();
+            .unwrap();
+        let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(error, (StatusCode::BAD_GATEWAY, "backend_unavailable"));
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(parsed["error"]["type"], "api_error");
     }
 
     #[tokio::test]
@@ -2797,7 +2733,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_messages_streaming_retryable_backend_error_returns_status_tuple() {
+    async fn test_messages_streaming_retryable_backend_error_returns_json_error() {
         let backend_url = spawn_static_backend(
             StatusCode::TOO_MANY_REQUESTS,
             "application/json",
@@ -2814,14 +2750,15 @@ mod tests {
             "stream": true
         }));
 
-        let error = messages(State(app), auth_headers(), axum::Json(request))
+        let response = messages(State(app), auth_headers(), axum::Json(request))
             .await
-            .unwrap_err();
+            .unwrap();
+        let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(
-            error,
-            (StatusCode::TOO_MANY_REQUESTS, "backend_error_retryable")
-        );
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(parsed["error"]["type"], "rate_limit_error");
+        assert_eq!(parsed["error"]["message"], "slow down");
     }
 
     #[tokio::test]
@@ -2854,7 +2791,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_messages_streaming_non_retryable_backend_error_returns_sse_error() {
+    async fn test_messages_streaming_non_retryable_backend_error_returns_json_error() {
         let backend_url = spawn_static_backend(
             StatusCode::FORBIDDEN,
             "application/json",
@@ -2875,10 +2812,308 @@ mod tests {
             .await
             .unwrap();
         let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("access denied"));
-        assert!(body.contains("event: message_stop"));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(parsed["error"]["type"], "permission_error");
+        assert_eq!(parsed["error"]["message"], "access denied");
+    }
+
+    #[tokio::test]
+    async fn test_messages_streaming_bad_key_returns_authentication_error() {
+        // The backend's own error shape: {"detail": "..."}.
+        let backend_url = spawn_static_backend(
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            json!({ "detail": "Authentication required." }).to_string(),
+            StatusCode::OK,
+            json!({ "data": [] }),
+        )
+        .await;
+        let app = test_app(backend_url, false);
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 32,
+            "stream": true
+        }));
+
+        let response = messages(State(app), auth_headers(), axum::Json(request))
+            .await
+            .unwrap();
+        let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "authentication_error");
+        assert_eq!(parsed["error"]["message"], "Authentication required.");
+    }
+
+    #[tokio::test]
+    async fn test_messages_streaming_payment_required_returns_billing_error() {
+        let backend_url = spawn_static_backend(
+            StatusCode::PAYMENT_REQUIRED,
+            "application/json",
+            json!({ "error": "Insufficient balance" }).to_string(),
+            StatusCode::OK,
+            json!({ "data": [] }),
+        )
+        .await;
+        let app = test_app(backend_url, false);
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 32,
+            "stream": true
+        }));
+
+        let response = messages(State(app), auth_headers(), axum::Json(request))
+            .await
+            .unwrap();
+        let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(parsed["error"]["type"], "billing_error");
+        assert_eq!(parsed["error"]["message"], "Insufficient balance");
+    }
+
+    #[tokio::test]
+    async fn test_messages_streaming_validation_error_returns_json_error() {
+        let app = test_app(spawn_mock_backend().await, false);
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [],
+            "max_tokens": 32,
+            "stream": true
+        }));
+
+        let response = messages(State(app), auth_headers(), axum::Json(request))
+            .await
+            .unwrap();
+        let (status, body) = response_text(response).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(parsed["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn test_client_errors_do_not_open_the_circuit_breaker() {
+        let backend_url = spawn_static_backend(
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            json!({ "detail": "Authentication required." }).to_string(),
+            StatusCode::OK,
+            json!({ "data": [] }),
+        )
+        .await;
+        let app = test_app(backend_url, false);
+        app.circuit_breaker.write().await.enabled = true;
+        for _ in 0..(crate::constants::CIRCUIT_BREAKER_FAILURE_THRESHOLD + 2) {
+            let request = request_from_value(json!({
+                "model": "zai-org/GLM-4.5-Air",
+                "messages": [{ "role": "user", "content": "hi" }],
+                "max_tokens": 32,
+                "stream": true
+            }));
+            let response = messages(State(app.clone()), auth_headers(), axum::Json(request))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let breaker = app.circuit_breaker.read().await;
+        assert!(!breaker.is_open);
+        assert_eq!(breaker.consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn test_server_errors_open_an_enabled_circuit_breaker() {
+        let backend_url = spawn_static_backend(
+            StatusCode::BAD_GATEWAY,
+            "application/json",
+            json!({ "detail": "upstream failed" }).to_string(),
+            StatusCode::OK,
+            json!({ "data": [] }),
+        )
+        .await;
+        let app = test_app(backend_url, false);
+        app.circuit_breaker.write().await.enabled = true;
+        for _ in 0..crate::constants::CIRCUIT_BREAKER_FAILURE_THRESHOLD {
+            let request = request_from_value(json!({
+                "model": "zai-org/GLM-4.5-Air",
+                "messages": [{ "role": "user", "content": "hi" }],
+                "max_tokens": 32,
+                "stream": false
+            }));
+            let response = messages(State(app.clone()), auth_headers(), axum::Json(request))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(app.circuit_breaker.read().await.is_open);
+    }
+
+    async fn spawn_header_capturing_backend() -> (String, Arc<RwLock<Vec<HeaderMap>>>) {
+        let captured = Arc::new(RwLock::new(Vec::<HeaderMap>::new()));
+        let captured_for_route = captured.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let captured = captured_for_route.clone();
+                async move {
+                    captured.write().await.push(headers);
+                    Json(json!({
+                        "id": "chatcmpl-headers",
+                        "object": "chat.completion",
+                        "model": "zai-org/GLM-4.5-Air",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "ok" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3 }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/v1/chat/completions"), captured)
+    }
+
+    #[tokio::test]
+    async fn test_messages_sends_x_api_key_to_backend_as_bearer() {
+        let (backend_url, captured) = spawn_header_capturing_backend().await;
+        let app = test_app(backend_url, false);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("cpk_test_key"));
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 32,
+            "stream": false
+        }));
+
+        let response = messages(State(app), headers, axum::Json(request))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let captured = captured.read().await;
+        let sent = &captured[0];
+        assert_eq!(sent.get(AUTHORIZATION).unwrap(), "Bearer cpk_test_key");
+        assert!(sent.get("x-api-key").is_none());
+        assert_eq!(sent.get("anthropic-version").unwrap(), "2023-06-01");
+    }
+
+    #[tokio::test]
+    async fn test_messages_sends_one_bearer_header_for_authorization() {
+        let (backend_url, captured) = spawn_header_capturing_backend().await;
+        let app = test_app(backend_url, false);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("cpk_bare_key"));
+        headers.insert("x-api-key", HeaderValue::from_static("cpk_other_key"));
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 32,
+            "stream": false
+        }));
+
+        messages(State(app), headers, axum::Json(request))
+            .await
+            .unwrap();
+
+        let captured = captured.read().await;
+        let values: Vec<_> = captured[0].get_all(AUTHORIZATION).iter().collect();
+        assert_eq!(values, vec!["Bearer cpk_bare_key"]);
+        assert!(captured[0].get("x-api-key").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_streaming_requests_ask_for_usage_and_report_it_from_the_final_chunk() {
+        let (backend_url, captured) = spawn_capturing_backend().await;
+        let app = test_app(backend_url.clone(), false);
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 32,
+            "stream": true
+        }));
+        let response = messages(State(app.clone()), auth_headers(), axum::Json(request))
+            .await
+            .unwrap();
+        let _ = response_text(response).await;
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 32,
+            "stream": false
+        }));
+        let response = messages(State(app), auth_headers(), axum::Json(request))
+            .await
+            .unwrap();
+        let _ = response_text(response).await;
+
+        let captured = captured.read().await;
+        assert_eq!(
+            captured[0]["stream_options"],
+            json!({ "include_usage": true })
+        );
+        assert!(captured[1].get("stream_options").is_none());
+
+        // OpenAI semantics: usage only in a final chunk with empty choices.
+        let chunks = [
+            json!({ "id": "c", "object": "chat.completion.chunk", "model": "m",
+                    "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "hello" }, "finish_reason": Value::Null }] }),
+            json!({ "id": "c", "object": "chat.completion.chunk", "model": "m",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
+            json!({ "id": "c", "object": "chat.completion.chunk", "model": "m", "choices": [],
+                    "usage": { "prompt_tokens": 9, "completion_tokens": 41, "total_tokens": 50 } }),
+        ];
+        let body = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n";
+        let backend_url = spawn_static_backend(
+            StatusCode::OK,
+            "text/event-stream",
+            body,
+            StatusCode::OK,
+            json!({ "data": [] }),
+        )
+        .await;
+        let request = request_from_value(json!({
+            "model": "zai-org/GLM-4.5-Air",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 64,
+            "stream": true
+        }));
+        let response = messages(
+            State(test_app(backend_url, false)),
+            auth_headers(),
+            axum::Json(request),
+        )
+        .await
+        .unwrap();
+        let (_, body) = response_text(response).await;
+        let delta_line = body
+            .lines()
+            .find(|line| line.starts_with("data: ") && line.contains("\"message_delta\""))
+            .unwrap();
+        let delta: Value = serde_json::from_str(&delta_line[6..]).unwrap();
+        assert_eq!(delta["usage"]["output_tokens"], 41);
     }
 
     #[tokio::test]

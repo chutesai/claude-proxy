@@ -41,7 +41,7 @@ run_payload() {
 evaluate_response() {
   local response=$1
 
-  if echo "$response" | grep -q "backend_error"; then
+  if echo "$response" | grep -q '"type":"error"'; then
     echo -e "  ${YELLOW}⚠ BACKEND LIMITATION${NC} - Proxy forwarded correctly, backend feature mismatch"
     ((PASSED++))
     return
