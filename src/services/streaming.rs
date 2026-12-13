@@ -3,25 +3,77 @@ use std::collections::HashMap;
 /// Maximum buffer size before clearing (1MB)
 const MAX_BUFFER_SIZE: usize = 1_048_576;
 
-/// Simple SSE event parser that accumulates lines until a blank line, then yields the combined `data:` payload.
+/// One server-sent event: its `event:` name, if it had one, and its `data:` lines joined by `\n`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Simple SSE event parser that accumulates lines until a blank line, then yields the event.
 /// This follows the SSE spec: multiple `data:` lines per event are joined by `\n`.
 /// Uses Vec<u8> buffer to handle split UTF-8 characters safely.
 pub struct SseEventParser {
     buf: Vec<u8>,
-    // Accumulates data: lines for the current event until blank line.
+    // The current event's `event:` name and `data:` lines, until a blank line.
+    cur_event: Option<String>,
     cur_data_lines: Vec<String>,
+}
+
+/// A line without its line ending (`\n` or `\r\n`).
+fn trim_line_ending(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// The value of an SSE field, after its `name:` prefix.
+fn field_value(value: &[u8]) -> String {
+    // from_utf8_lossy is safe here because we are at line boundaries
+    // (assuming SSE lines are valid UTF-8, which they should be)
+    String::from_utf8_lossy(value).trim_start().to_string()
 }
 
 impl SseEventParser {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(16 * 1024),
+            cur_event: None,
             cur_data_lines: Vec::with_capacity(4),
         }
     }
 
-    /// Feed bytes and extract zero or more complete SSE event payloads (already joined).
-    pub fn push_and_drain_events(&mut self, chunk: &[u8]) -> Vec<String> {
+    /// The current event, if it has data, and start the next one.
+    fn take_event(&mut self) -> Option<SseEvent> {
+        let event = self.cur_event.take();
+        if self.cur_data_lines.is_empty() {
+            return None;
+        }
+        let data = self.cur_data_lines.join("\n");
+        self.cur_data_lines.clear();
+        Some(SseEvent { event, data })
+    }
+
+    /// Handle one non-blank line, without its line ending.
+    fn push_line(&mut self, line: &[u8], out: &mut Vec<SseEvent>) {
+        if let Some(value) = line.strip_prefix(b"data:") {
+            self.cur_data_lines.push(field_value(value));
+        } else if let Some(value) = line.strip_prefix(b"event:") {
+            self.cur_event = Some(field_value(value));
+        } else if line.trim_ascii_start().starts_with(b"{") {
+            // The Chutes API reports a failure after the stream started as a bare JSON
+            // object on its own line, with no `data:` prefix, at the end of the stream. An
+            // event still waiting for its blank line is complete at this point.
+            out.extend(self.take_event());
+            out.push(SseEvent {
+                event: None,
+                data: String::from_utf8_lossy(line).trim().to_string(),
+            });
+        }
+        // Other lines (`id:`, `retry:`, comments) are ignored.
+    }
+
+    /// Feed bytes and extract zero or more complete SSE events.
+    pub fn push_and_drain_events(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         // Check buffer size limit to prevent unbounded growth
         if self.buf.len() + chunk.len() > MAX_BUFFER_SIZE {
             log::warn!(
@@ -32,6 +84,7 @@ impl SseEventParser {
             );
             // Clear buffer and start fresh with new chunk
             self.buf.clear();
+            self.cur_event = None;
             self.cur_data_lines.clear();
         }
 
@@ -42,81 +95,30 @@ impl SseEventParser {
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             // Take the line including the newline
             let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-
-            // Trim newline and possible carriage return
-            let mut len = line_bytes.len();
-            if len > 0 && line_bytes[len - 1] == b'\n' {
-                len -= 1;
-                if len > 0 && line_bytes[len - 1] == b'\r' {
-                    len -= 1;
-                }
-            }
-
-            let trimmed = &line_bytes[..len];
+            let line = trim_line_ending(&line_bytes);
 
             // Blank line => event terminator
-            if trimmed.is_empty() {
-                if !self.cur_data_lines.is_empty() {
-                    let payload = self.cur_data_lines.join("\n");
-                    self.cur_data_lines.clear();
-                    out.push(payload);
-                }
-                continue;
-            }
-
-            // Only collect `data:` lines, ignore others (e.g., `event:`/`id:`)
-            // Check for "data:" prefix (bytes: [100, 97, 116, 97, 58])
-            if trimmed.starts_with(b"data:") {
-                let data_content = &trimmed[5..];
-                // Convert safely to string now that we have full lines
-                // We use from_utf8_lossy here which is safe because we are at line boundaries
-                // (assuming SSE lines are valid UTF-8, which they should be)
-                let s = String::from_utf8_lossy(data_content)
-                    .trim_start()
-                    .to_string();
-                self.cur_data_lines.push(s);
+            if line.is_empty() {
+                out.extend(self.take_event());
+            } else {
+                self.push_line(line, &mut out);
             }
         }
 
         out
     }
 
-    /// Flush at end-of-stream (if the server doesn't send a final blank line).
-    pub fn flush(mut self) -> Option<String> {
-        // If there is data in buf that doesn't end in newline, we should try to process it
-        if !self.buf.is_empty() {
-            // Process remaining buffer as one last line
-            let line_bytes = std::mem::take(&mut self.buf);
-            let mut len = line_bytes.len();
-            // Trim logic (though unlikely to have trailing \n here due to loop condition)
-            if len > 0 && line_bytes[len - 1] == b'\n' {
-                len -= 1;
-                if len > 0 && line_bytes[len - 1] == b'\r' {
-                    len -= 1;
-                }
-            }
-            let trimmed = &line_bytes[..len];
-
-            if trimmed.starts_with(b"data:") {
-                let data_content = &trimmed[5..];
-                let s = String::from_utf8_lossy(data_content)
-                    .trim_start()
-                    .to_string();
-                self.cur_data_lines.push(s);
-            } else if self.cur_data_lines.is_empty() && trimmed.starts_with(b"{") {
-                // The Chutes API reports a failure after the stream started as a bare JSON
-                // object at the end of the stream, with no `data:` prefix or line ending.
-                self.cur_data_lines
-                    .push(String::from_utf8_lossy(trimmed).trim().to_string());
-            }
+    /// Flush at end-of-stream: the last line without a line ending, and an event without its
+    /// final blank line.
+    pub fn flush(mut self) -> Vec<SseEvent> {
+        let mut out = Vec::new();
+        let line_bytes = std::mem::take(&mut self.buf);
+        let line = trim_line_ending(&line_bytes);
+        if !line.is_empty() {
+            self.push_line(line, &mut out);
         }
-
-        if !self.cur_data_lines.is_empty() {
-            let payload = self.cur_data_lines.join("\n");
-            Some(payload)
-        } else {
-            None
-        }
+        out.extend(self.take_event());
+        out
     }
 }
 
@@ -135,6 +137,10 @@ pub type ToolsMap = HashMap<usize, ToolBuf>;
 mod tests {
     use super::*;
 
+    fn data(events: Vec<SseEvent>) -> Vec<String> {
+        events.into_iter().map(|event| event.data).collect()
+    }
+
     // ============================================================================
     // SseEventParser tests
     // ============================================================================
@@ -145,7 +151,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: hello\n\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "hello");
+        assert_eq!(events[0].data, "hello");
     }
 
     #[test]
@@ -154,8 +160,8 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: first\n\ndata: second\n\n");
 
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0], "first");
-        assert_eq!(events[1], "second");
+        assert_eq!(events[0].data, "first");
+        assert_eq!(events[1].data, "second");
     }
 
     #[test]
@@ -164,7 +170,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: line1\ndata: line2\n\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "line1\nline2");
+        assert_eq!(events[0].data, "line1\nline2");
     }
 
     #[test]
@@ -178,7 +184,7 @@ mod tests {
         // Second chunk - completion
         let events2 = parser.push_and_drain_events(b"\n\n");
         assert_eq!(events2.len(), 1);
-        assert_eq!(events2[0], "incomplete");
+        assert_eq!(events2[0].data, "incomplete");
     }
 
     #[test]
@@ -193,7 +199,7 @@ mod tests {
 
         let events3 = parser.push_and_drain_events(b"\n\n");
         assert_eq!(events3.len(), 1);
-        assert_eq!(events3[0], "hello");
+        assert_eq!(events3[0].data, "hello");
     }
 
     #[test]
@@ -202,7 +208,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"event: message\nid: 123\ndata: payload\n\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "payload");
+        assert_eq!(events[0].data, "payload");
     }
 
     #[test]
@@ -211,7 +217,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: \n\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "");
+        assert_eq!(events[0].data, "");
     }
 
     #[test]
@@ -220,8 +226,8 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: test\n\n\n\ndata: next\n\n");
 
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0], "test");
-        assert_eq!(events[1], "next");
+        assert_eq!(events[0].data, "test");
+        assert_eq!(events[1].data, "next");
     }
 
     #[test]
@@ -230,7 +236,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: test\r\n\r\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "test");
+        assert_eq!(events[0].data, "test");
     }
 
     #[test]
@@ -239,7 +245,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: [DONE]\n\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "[DONE]");
+        assert_eq!(events[0].data, "[DONE]");
     }
 
     #[test]
@@ -248,7 +254,7 @@ mod tests {
         let events = parser.push_and_drain_events(b"data: {\"key\":\"value\"}\n\n");
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], r#"{"key":"value"}"#);
+        assert_eq!(events[0].data, r#"{"key":"value"}"#);
     }
 
     #[test]
@@ -258,7 +264,7 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         // Leading space after colon is stripped
-        assert_eq!(events[0], "spaced content  ");
+        assert_eq!(events[0].data, "spaced content  ");
     }
 
     #[test]
@@ -278,7 +284,7 @@ mod tests {
         // flush() consumes the parser and returns accumulated data lines
         let flushed = parser.flush();
         // The "data: incomplete\n" was parsed, data line was accumulated
-        assert_eq!(flushed, Some("incomplete".to_string()));
+        assert_eq!(data(flushed), vec!["incomplete"]);
     }
 
     #[test]
@@ -289,7 +295,7 @@ mod tests {
 
         // flush() handles the remaining bytes
         let flushed = parser.flush();
-        assert_eq!(flushed, Some("partial".to_string()));
+        assert_eq!(data(flushed), vec!["partial"]);
     }
 
     #[test]
@@ -297,7 +303,7 @@ mod tests {
         let parser = SseEventParser::new();
 
         let flushed = parser.flush();
-        assert_eq!(flushed, None);
+        assert!(flushed.is_empty());
     }
 
     #[test]
@@ -306,7 +312,7 @@ mod tests {
         let _events = parser.push_and_drain_events(b"data: complete\n\n");
 
         let flushed = parser.flush();
-        assert_eq!(flushed, None);
+        assert!(flushed.is_empty());
     }
 
     #[test]
@@ -319,7 +325,7 @@ mod tests {
 
         let events = parser.push_and_drain_events(input.as_bytes());
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].len(), 1000);
+        assert_eq!(events[0].data.len(), 1000);
     }
 
     #[test]
@@ -344,8 +350,8 @@ mod tests {
 
         let events = parser.push_and_drain_events(chunk);
         assert_eq!(events.len(), 1);
-        assert!(events[0].contains("chatcmpl-123"));
-        assert!(events[0].contains("Hello"));
+        assert!(events[0].data.contains("chatcmpl-123"));
+        assert!(events[0].data.contains("Hello"));
     }
 
     #[test]
@@ -355,8 +361,8 @@ mod tests {
 
         let events = parser.push_and_drain_events(chunk);
         assert_eq!(events.len(), 1);
-        assert!(events[0].contains("content_block_delta"));
-        assert!(events[0].contains("Hello"));
+        assert!(events[0].data.contains("content_block_delta"));
+        assert!(events[0].data.contains("Hello"));
     }
 
     #[test]
@@ -365,7 +371,7 @@ mod tests {
         let events = parser.push_and_drain_events("data: Hello 世界 🌍\n\n".as_bytes());
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "Hello 世界 🌍");
+        assert_eq!(events[0].data, "Hello 世界 🌍");
     }
 
     #[test]
@@ -377,9 +383,9 @@ mod tests {
         let events = parser.push_and_drain_events(input);
 
         assert_eq!(events.len(), 3);
-        assert_eq!(events[0], "first");
-        assert_eq!(events[1], "second");
-        assert_eq!(events[2], "third");
+        assert_eq!(events[0].data, "first");
+        assert_eq!(events[1].data, "second");
+        assert_eq!(events[2].data, "third");
     }
 
     #[test]
@@ -402,21 +408,85 @@ mod tests {
         let events2 = parser.push_and_drain_events(&chunk2_with_newline);
 
         assert_eq!(events2.len(), 1);
-        assert_eq!(events2[0], "price: €");
+        assert_eq!(events2[0].data, "price: €");
     }
 
     #[test]
     fn test_sse_parser_flush_returns_trailing_bare_json_object() {
         let mut parser = SseEventParser::new();
         let events = parser.push_and_drain_events(b"data: first\n\n{\"error\": \"failed\"}");
-        assert_eq!(events, vec!["first"]);
-        assert_eq!(parser.flush().as_deref(), Some("{\"error\": \"failed\"}"));
+        assert_eq!(data(events), vec!["first"]);
+        assert_eq!(data(parser.flush()), vec!["{\"error\": \"failed\"}"]);
     }
 
     #[test]
     fn test_sse_parser_flush_ignores_other_trailing_text() {
         let mut parser = SseEventParser::new();
         parser.push_and_drain_events(b"data: first\n\n: comment");
-        assert_eq!(parser.flush(), None);
+        assert!(parser.flush().is_empty());
+    }
+
+    #[test]
+    fn test_sse_parser_keeps_the_event_name() {
+        let mut parser = SseEventParser::new();
+        let events = parser.push_and_drain_events(b"event: error\ndata: failed\n\ndata: next\n\n");
+        assert_eq!(
+            events,
+            vec![
+                SseEvent {
+                    event: Some("error".into()),
+                    data: "failed".into()
+                },
+                SseEvent {
+                    event: None,
+                    data: "next".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sse_parser_event_name_without_data_is_dropped() {
+        let mut parser = SseEventParser::new();
+        let events = parser.push_and_drain_events(b"event: ping\n\ndata: next\n\n");
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: None,
+                data: "next".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn test_sse_parser_returns_bare_json_lines() {
+        for input in [
+            &b"data: first\n\n{\"error\": \"failed\"}\n"[..],
+            b"data: first\n\n{\"error\": \"failed\"}\r\n",
+            b"data: first\n\n{\"error\": \"failed\"}\n\n",
+            b"data: first\n\n  {\"error\": \"failed\"}\n",
+            // A bare JSON line completes the event before it.
+            b"data: first\n{\"error\": \"failed\"}\n",
+        ] {
+            let mut parser = SseEventParser::new();
+            let events = parser.push_and_drain_events(input);
+            assert_eq!(
+                data(events),
+                vec!["first", "{\"error\": \"failed\"}"],
+                "{input:?}"
+            );
+            assert!(parser.flush().is_empty(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_sse_parser_flush_returns_an_event_and_a_trailing_bare_json_object() {
+        let mut parser = SseEventParser::new();
+        let events = parser.push_and_drain_events(b"data: first\n{\"error\": \"failed\"}");
+        assert!(events.is_empty());
+        assert_eq!(
+            data(parser.flush()),
+            vec!["first", "{\"error\": \"failed\"}"]
+        );
     }
 }
