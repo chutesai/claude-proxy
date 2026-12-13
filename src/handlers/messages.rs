@@ -1779,143 +1779,135 @@ pub async fn messages(
             backend_reported_usage: false,
         };
         let mut sse_parser = SseEventParser::new();
-        let mut done = false;
-        let mut fatal_error = false;
+        let mut outcome = StreamPayloadOutcome::Continue;
 
         log::debug!("🌊 Begin processing SSE from backend");
-        while let Some(item) = bytes_stream.next().await {
+        'read: while let Some(item) = bytes_stream.next().await {
             let chunk = match item {
                 Ok(chunk) => chunk,
                 Err(err) => {
+                    // The backend response failed. Anything the parser still holds is
+                    // incomplete, and reqwest keeps returning an error (a body past the
+                    // client's timeout does so on every poll), so end the stream here.
                     log::warn!("❌ Error reading chunk from stream: {}", err);
-                    emit_stream_error(&tx, "api_error", "The backend stream was interrupted.")
-                        .await;
-                    fatal_error = true;
-                    break;
+                    if !emit_stream_error(&tx, "api_error", "The backend stream was interrupted.")
+                        .await
+                    {
+                        log::debug!("🔌 Client disconnected before the stream error");
+                    }
+                    return;
                 }
             };
 
             for payload in sse_parser.push_and_drain_events(&chunk) {
                 let data = payload.trim();
-                match process_backend_sse_payload(&tx, &mut stream_state, data).await {
-                    StreamPayloadOutcome::Continue => {}
-                    StreamPayloadOutcome::Done => {
-                        done = true;
-                        break;
-                    }
-                    StreamPayloadOutcome::FatalError => {
-                        done = true;
-                        fatal_error = true;
-                        break;
-                    }
-                    StreamPayloadOutcome::ClientDisconnected => {
-                        done = true;
-                        break;
-                    }
+                outcome = process_backend_sse_payload(&tx, &mut stream_state, data).await;
+                if !matches!(outcome, StreamPayloadOutcome::Continue) {
+                    break 'read;
                 }
-            }
-
-            if fatal_error {
-                break;
-            }
-
-            if done {
-                break;
             }
         }
 
         // Flush any trailing event if backend didn't send final blank line
-        if !done {
+        if matches!(outcome, StreamPayloadOutcome::Continue) {
             if let Some(payload) = sse_parser.flush() {
                 let data = payload.trim();
-                match process_backend_sse_payload(&tx, &mut stream_state, data).await {
-                    StreamPayloadOutcome::Continue | StreamPayloadOutcome::Done => {}
-                    StreamPayloadOutcome::FatalError => {
-                        fatal_error = true;
-                    }
-                    StreamPayloadOutcome::ClientDisconnected => {}
-                }
+                outcome = process_backend_sse_payload(&tx, &mut stream_state, data).await;
             }
         }
 
-        // Close any open blocks and finish the message. After an error event the stream
-        // ends there, as from the Anthropic API.
-        if !fatal_error {
-            if stream_state.thinking_open {
-                let ev =
-                    json!({ "type":"content_block_stop", "index":stream_state.thinking_index });
-                let _ = tx
-                    .send(
-                        Event::default()
-                            .event("content_block_stop")
-                            .data(ev.to_string()),
-                    )
-                    .await;
-                log::info!(
-                    "🧠 OUTPUT: Closed thinking block at end (index={})",
-                    stream_state.thinking_index
-                );
-            }
-            if stream_state.text_open {
-                let ev = json!({ "type":"content_block_stop", "index":stream_state.text_index });
-                let _ = tx
-                    .send(
-                        Event::default()
-                            .event("content_block_stop")
-                            .data(ev.to_string()),
-                    )
-                    .await;
-            }
-            for tb in stream_state.tools.values() {
-                let stop = json!({ "type":"content_block_stop", "index":tb.block_index });
-                let _ = tx
-                    .send(
-                        Event::default()
-                            .event("content_block_stop")
-                            .data(stop.to_string()),
-                    )
-                    .await;
-            }
-
-            let md = json!({
-                "type":"message_delta",
-                "delta":{"stop_reason":stream_state.final_stop_reason,"stop_sequence":null},
-                "usage":{"output_tokens":stream_state.output_token_count}
-            });
-            // Critical: if these final events fail, stream is incomplete - but log it
-            if tx
-                .send(Event::default().event("message_delta").data(md.to_string()))
-                .await
-                .is_err()
-            {
-                log::debug!("🔌 Client disconnected before message_delta");
+        match outcome {
+            // An error event ends the stream, as from the Anthropic API. The backend response
+            // has failed, so there is nothing to drain either.
+            StreamPayloadOutcome::FatalError => return,
+            StreamPayloadOutcome::ClientDisconnected => {
+                log::debug!("🔌 Client disconnected - not finishing the message");
                 return;
             }
+            StreamPayloadOutcome::Continue | StreamPayloadOutcome::Done => {}
+        }
 
-            if tx
+        // Close any open blocks and finish message
+        if stream_state.thinking_open {
+            let ev = json!({ "type":"content_block_stop", "index":stream_state.thinking_index });
+            let _ = tx
                 .send(
                     Event::default()
-                        .event("message_stop")
-                        .data(json!({"type":"message_stop"}).to_string()),
+                        .event("content_block_stop")
+                        .data(ev.to_string()),
                 )
-                .await
-                .is_err()
-            {
-                log::debug!("🔌 Client disconnected before message_stop");
-                return;
-            }
+                .await;
+            log::info!(
+                "🧠 OUTPUT: Closed thinking block at end (index={})",
+                stream_state.thinking_index
+            );
+        }
+        if stream_state.text_open {
+            let ev = json!({ "type":"content_block_stop", "index":stream_state.text_index });
+            let _ = tx
+                .send(
+                    Event::default()
+                        .event("content_block_stop")
+                        .data(ev.to_string()),
+                )
+                .await;
+        }
+        for tb in stream_state.tools.values() {
+            let stop = json!({ "type":"content_block_stop", "index":tb.block_index });
+            let _ = tx
+                .send(
+                    Event::default()
+                        .event("content_block_stop")
+                        .data(stop.to_string()),
+                )
+                .await;
+        }
+
+        let md = json!({
+            "type":"message_delta",
+            "delta":{"stop_reason":stream_state.final_stop_reason,"stop_sequence":null},
+            "usage":{"output_tokens":stream_state.output_token_count}
+        });
+        // Critical: if these final events fail, stream is incomplete - but log it
+        if tx
+            .send(Event::default().event("message_delta").data(md.to_string()))
+            .await
+            .is_err()
+        {
+            log::debug!("🔌 Client disconnected before message_delta");
+            return;
+        }
+
+        if tx
+            .send(
+                Event::default()
+                    .event("message_stop")
+                    .data(json!({"type":"message_stop"}).to_string()),
+            )
+            .await
+            .is_err()
+        {
+            log::debug!("🔌 Client disconnected before message_stop");
+            return;
         }
 
         log::debug!("🏁 Streaming task completed");
 
+        // End the client's stream before draining the backend.
+        drop(tx);
+
+        let cb_clone = app.circuit_breaker.clone();
+        tokio::spawn(async move {
+            cb_clone.write().await.record_success();
+        });
+
         // Drain any remaining bytes from backend stream to avoid cancelling the request
-        // This ensures the backend doesn't see a connection reset/cancellation
+        // This ensures the backend doesn't see a connection reset/cancellation. Stop at the
+        // first read error: a body past the client's timeout returns one on every poll.
         log::debug!("🔄 Draining remaining backend stream...");
         let mut drained_bytes = 0;
-        while let Some(item) = bytes_stream.next().await {
-            if let Ok(chunk) = item {
-                drained_bytes += chunk.len();
-            }
+        while let Some(Ok(chunk)) = bytes_stream.next().await {
+            drained_bytes += chunk.len();
         }
         if drained_bytes > 0 {
             log::debug!(
@@ -1924,14 +1916,6 @@ pub async fn messages(
             );
         } else {
             log::debug!("✅ Backend stream was already fully consumed");
-        }
-
-        // Record circuit breaker success if no fatal error
-        if !fatal_error {
-            let cb_clone = app.circuit_breaker.clone();
-            tokio::spawn(async move {
-                cb_clone.write().await.record_success();
-            });
         }
     });
 
@@ -1963,6 +1947,7 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::RwLock;
 
     #[test]
@@ -2399,16 +2384,20 @@ mod tests {
         )
     }
 
-    async fn stream_with_backend_body(body: String) -> String {
-        let backend_url = spawn_static_backend(
-            StatusCode::OK,
-            "text/event-stream",
-            body,
-            StatusCode::OK,
-            json!({ "data": [] }),
+    fn finish_chunk(finish_reason: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-err",
+                "object": "chat.completion.chunk",
+                "model": "zai-org/GLM-4.5-Air",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
+            })
         )
-        .await;
-        let app = test_app(backend_url, false);
+    }
+
+    /// A streaming request through `messages()`; returns the SSE body sent to the client.
+    async fn stream_request(app: App) -> String {
         let request = request_from_value(json!({
             "model": "zai-org/GLM-4.5-Air",
             "messages": [{ "role": "user", "content": "hi" }],
@@ -2423,7 +2412,74 @@ mod tests {
         body
     }
 
-    /// The `data:` payload of the stream's `error` event, which must be its last event.
+    async fn stream_with_backend_body(body: String) -> String {
+        let backend_url = spawn_static_backend(
+            StatusCode::OK,
+            "text/event-stream",
+            body,
+            StatusCode::OK,
+            json!({ "data": [] }),
+        )
+        .await;
+        stream_request(test_app(backend_url, false)).await
+    }
+
+    /// How a test backend's streamed response ends after its chunks.
+    #[derive(Clone, Copy)]
+    enum StreamEnd {
+        /// The connection fails.
+        Fail,
+        /// The response stays open and sends nothing more.
+        Hang,
+    }
+
+    async fn spawn_chunked_backend(chunks: Vec<String>, end: StreamEnd) -> String {
+        let app_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let chunks = chunks.clone();
+                async move {
+                    let head =
+                        futures::stream::iter(chunks.into_iter().map(Ok::<String, std::io::Error>));
+                    let tail = match end {
+                        StreamEnd::Fail => futures::stream::once(async {
+                            // Let the chunks reach the proxy before the connection fails.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            Err::<String, _>(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "backend went away",
+                            ))
+                        })
+                        .boxed(),
+                        StreamEnd::Hang => {
+                            futures::stream::pending::<Result<String, std::io::Error>>().boxed()
+                        }
+                    };
+                    let mut response =
+                        Response::new(axum::body::Body::from_stream(head.chain(tail)));
+                    response
+                        .headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                    response
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app_router).await.unwrap();
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    fn app_with_backend_timeout(backend_url: String, timeout: Duration) -> App {
+        let mut app = test_app(backend_url, false);
+        app.client = reqwest::Client::builder().timeout(timeout).build().unwrap();
+        app
+    }
+
+    /// The `data:` payload of the stream's `error` event, which must be its last event and
+    /// its only error event.
     fn final_error_event(body: &str) -> Value {
         let events: Vec<&str> = body
             .split("\n\n")
@@ -2433,6 +2489,14 @@ mod tests {
         assert!(
             last.starts_with("event: error\n"),
             "last event is not an error event: {last}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("event: error\n"))
+                .count(),
+            1,
+            "more than one error event: {body}"
         );
         assert!(!body.contains("event: message_stop"));
         assert!(!body.contains("event: message_delta"));
@@ -2494,48 +2558,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_interrupted_backend_stream_becomes_an_error_event() {
-        let app_router = Router::new().route(
-            "/v1/chat/completions",
-            post(|| async {
-                // One chunk, then the connection fails.
-                let parts = futures::stream::unfold(0u8, |step| async move {
-                    match step {
-                        0 => Some((Ok::<String, std::io::Error>(first_text_chunk()), 1)),
-                        1 => {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            let error = std::io::Error::new(
-                                std::io::ErrorKind::ConnectionReset,
-                                "backend went away",
-                            );
-                            Some((Err(error), 2))
-                        }
-                        _ => None,
-                    }
-                });
-                let mut response = Response::new(axum::body::Body::from_stream(parts));
-                response
-                    .headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-                response
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app_router).await.unwrap();
-        });
-        let app = test_app(format!("http://{addr}/v1/chat/completions"), false);
-        let request = request_from_value(json!({
-            "model": "zai-org/GLM-4.5-Air",
-            "messages": [{ "role": "user", "content": "hi" }],
-            "max_tokens": 32,
-            "stream": true
-        }));
+        // One chunk, then the connection fails.
+        let backend_url = spawn_chunked_backend(vec![first_text_chunk()], StreamEnd::Fail).await;
 
-        let response = messages(State(app), auth_headers(), axum::Json(request))
-            .await
-            .unwrap();
-        let (_status, body) = response_text(response).await;
+        let body = stream_request(test_app(backend_url, false)).await;
 
         assert!(body.contains("Partial"));
         let error = final_error_event(&body);
@@ -2553,6 +2579,70 @@ mod tests {
         assert!(streamed
             .trim_end()
             .ends_with("data: {\"type\":\"message_stop\"}"));
+    }
+
+    #[tokio::test]
+    async fn test_backend_timeout_ends_the_client_stream_with_an_error_event() {
+        // One chunk, then nothing until the client's total timeout passes. reqwest then
+        // returns the timeout error on every poll of the body.
+        let backend_url = spawn_chunked_backend(vec![first_text_chunk()], StreamEnd::Hang).await;
+        let app = app_with_backend_timeout(backend_url, Duration::from_millis(500));
+
+        let body = tokio::time::timeout(Duration::from_secs(10), stream_request(app))
+            .await
+            .expect("the client stream did not end after the backend timed out");
+
+        assert!(body.contains("Partial"));
+        let error = final_error_event(&body);
+        assert_eq!(error["error"]["type"], "api_error");
+        assert_eq!(
+            error["error"]["message"],
+            "The backend stream was interrupted."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_client_stream_ends_at_done_while_the_backend_stays_open() {
+        let backend_url = spawn_chunked_backend(
+            vec![first_text_chunk() + &finish_chunk("stop") + "data: [DONE]\n\n"],
+            StreamEnd::Hang,
+        )
+        .await;
+        let app = app_with_backend_timeout(backend_url, Duration::from_secs(60));
+
+        let body = tokio::time::timeout(Duration::from_secs(5), stream_request(app))
+            .await
+            .expect("the client stream did not end at [DONE]");
+
+        assert!(!body.contains("event: error"));
+        assert!(body
+            .trim_end()
+            .ends_with("data: {\"type\":\"message_stop\"}"));
+    }
+
+    #[tokio::test]
+    async fn test_read_failure_ends_the_stream_without_processing_buffered_data() {
+        // The last line before the failure is a `data:` line still waiting for its blank line.
+        for buffered in [
+            json!({ "choices": [{ "index": 0, "delta": { "content": "AFTER" }, "finish_reason": Value::Null }] }),
+            json!({ "error": { "message": "second error", "code": 503 } }),
+        ] {
+            let backend_url = spawn_chunked_backend(
+                vec![first_text_chunk(), format!("data: {buffered}\n")],
+                StreamEnd::Fail,
+            )
+            .await;
+
+            let body = stream_request(test_app(backend_url, false)).await;
+
+            assert!(!body.contains("AFTER"), "{body}");
+            assert!(!body.contains("second error"), "{body}");
+            let error = final_error_event(&body);
+            assert_eq!(
+                error["error"]["message"],
+                "The backend stream was interrupted."
+            );
+        }
     }
 
     #[tokio::test]
