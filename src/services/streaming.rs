@@ -103,6 +103,11 @@ impl SseEventParser {
                     .trim_start()
                     .to_string();
                 self.cur_data_lines.push(s);
+            } else if self.cur_data_lines.is_empty() && trimmed.starts_with(b"{") {
+                // The Chutes API reports a failure after the stream started as a bare JSON
+                // object at the end of the stream, with no `data:` prefix or line ending.
+                self.cur_data_lines
+                    .push(String::from_utf8_lossy(trimmed).trim().to_string());
             }
         }
 
@@ -398,5 +403,20 @@ mod tests {
 
         assert_eq!(events2.len(), 1);
         assert_eq!(events2[0], "price: €");
+    }
+
+    #[test]
+    fn test_sse_parser_flush_returns_trailing_bare_json_object() {
+        let mut parser = SseEventParser::new();
+        let events = parser.push_and_drain_events(b"data: first\n\n{\"error\": \"failed\"}");
+        assert_eq!(events, vec!["first"]);
+        assert_eq!(parser.flush().as_deref(), Some("{\"error\": \"failed\"}"));
+    }
+
+    #[test]
+    fn test_sse_parser_flush_ignores_other_trailing_text() {
+        let mut parser = SseEventParser::new();
+        parser.push_and_drain_events(b"data: first\n\n: comment");
+        assert_eq!(parser.flush(), None);
     }
 }

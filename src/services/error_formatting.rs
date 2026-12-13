@@ -1,55 +1,3 @@
-use serde_json::Value;
-
-/// Format backend error into user-friendly structured message
-pub fn format_backend_error(error_msg: &str, raw_json: &str) -> String {
-    // Try to extract model name from context if available
-    let model_name = if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
-        val.get("model").and_then(|m| m.as_str()).map(String::from)
-    } else {
-        None
-    };
-
-    let mut formatted = String::from("⚠️ Backend Error\n\n");
-
-    if let Some(model) = model_name {
-        formatted.push_str(&format!("Model: {}\n", model));
-    }
-
-    formatted.push_str(&format!("Error: {}\n\n", error_msg));
-
-    // Add specific suggestions based on error type
-    if error_msg.contains("token") && error_msg.contains("exceed") {
-        if let Some(requested) = error_msg
-            .split("total of ")
-            .nth(1)
-            .and_then(|s| s.split(" tokens").next())
-        {
-            formatted.push_str(&format!("Requested: {} tokens\n", requested));
-        }
-        if let Some(limit) = error_msg
-            .split("maximum context length of ")
-            .nth(1)
-            .and_then(|s| s.split(" tokens").next())
-        {
-            formatted.push_str(&format!("Limit: {} tokens\n\n", limit));
-        }
-        formatted.push_str("💡 Suggestions:\n");
-        formatted.push_str("• Reduce message history\n");
-        formatted.push_str("• Use a model with larger context\n");
-        formatted.push_str("• Decrease max_tokens parameter\n");
-    } else if error_msg.contains("rate limit") {
-        formatted.push_str("💡 Suggestions:\n");
-        formatted.push_str("• Wait a moment before retrying\n");
-        formatted.push_str("• Check your API quota\n");
-    } else if error_msg.contains("insufficient") || error_msg.contains("quota") {
-        formatted.push_str("💡 Suggestions:\n");
-        formatted.push_str("• Check your account balance\n");
-        formatted.push_str("• Verify API key permissions\n");
-    }
-
-    formatted
-}
-
 /// Build markdown content for synthetic 404 response listing available models
 pub fn build_model_list_content(
     requested_model: &str,
@@ -146,33 +94,6 @@ pub fn build_model_list_content(
 mod tests {
     use super::*;
     use crate::models::ModelInfo;
-
-    #[test]
-    fn test_format_backend_error_includes_model_and_token_suggestions() {
-        let message = format_backend_error(
-            "requested a total of 120000 tokens which exceed maximum context length of 64000 tokens",
-            r#"{"model":"deepseek-r1"}"#,
-        );
-
-        assert!(message.contains("Model: deepseek-r1"));
-        assert!(message.contains("Requested: 120000"));
-        assert!(message.contains("Limit: 64000"));
-        assert!(message.contains("Reduce message history"));
-    }
-
-    #[test]
-    fn test_format_backend_error_adds_rate_limit_suggestions() {
-        let message = format_backend_error("rate limit exceeded", "{}");
-        assert!(message.contains("Wait a moment before retrying"));
-        assert!(message.contains("Check your API quota"));
-    }
-
-    #[test]
-    fn test_format_backend_error_adds_quota_suggestions() {
-        let message = format_backend_error("insufficient quota", "{}");
-        assert!(message.contains("Check your account balance"));
-        assert!(message.contains("Verify API key permissions"));
-    }
 
     #[test]
     fn test_build_model_list_content_groups_reasoning_and_standard_models() {

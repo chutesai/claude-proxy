@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16] - 2026-12-13
+
+### Fixed
+- **Errors after the stream starts are `error` events** - A backend error during a stream (an `{"error": ...}` chunk, an `event: error`, or a bare JSON error object at the end of the stream) was written as an assistant text block, and the message still ended with `message_delta` and `message_stop`. It is now an Anthropic `event: error` with `{"type":"error","error":{"type","message"}}`, and the stream ends there, as from the Anthropic API. The error type comes from the error's `code` or `status` (503 is `overloaded_error`), otherwise `api_error`. A backend connection that fails mid-stream is reported the same way, instead of ending as a normal reply.
+
 ## [0.1.15] - 2026-12-11
 
 ### Fixed
