@@ -112,7 +112,6 @@ pub struct OAIStreamChunk {
     #[allow(dead_code)]
     pub id: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub object: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
