@@ -35,10 +35,13 @@ fn anthropic_error_type(status: StatusCode) -> &'static str {
         StatusCode::PAYMENT_REQUIRED => "billing_error",
         StatusCode::FORBIDDEN => "permission_error",
         StatusCode::NOT_FOUND => "not_found_error",
+        StatusCode::CONFLICT => "conflict_error",
         StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
         StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
         StatusCode::GATEWAY_TIMEOUT => "timeout_error",
         StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+        // The Anthropic API's status for overloaded_error.
+        _ if status.as_u16() == 529 => "overloaded_error",
         _ if status.is_server_error() => "api_error",
         _ => "invalid_request_error",
     }
@@ -636,32 +639,74 @@ async fn stream_tool_call_value(
     stream_tool_call_piece(tx, state, idx, id, name, arguments).await
 }
 
-/// Anthropic `error` type for an error the backend reported after the stream started.
-fn stream_error_type(error: &Value) -> &'static str {
-    error
-        .get("code")
-        .or_else(|| error.get("status"))
-        .and_then(Value::as_u64)
-        .and_then(|code| u16::try_from(code).ok())
-        .and_then(|code| StatusCode::from_u16(code).ok())
+/// The Anthropic API's error types (https://platform.claude.com/docs/en/api/errors).
+const ANTHROPIC_ERROR_TYPES: [&str; 11] = [
+    "invalid_request_error",
+    "authentication_error",
+    "billing_error",
+    "permission_error",
+    "not_found_error",
+    "conflict_error",
+    "request_too_large",
+    "rate_limit_error",
+    "api_error",
+    "timeout_error",
+    "overloaded_error",
+];
+
+/// The HTTP error status in an error's `code` or `status` field, as a number or a numeric
+/// string. A symbolic code such as `rate_limit_exceeded` is not one.
+fn error_status(value: &Value) -> Option<StatusCode> {
+    let code = value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())?;
+    StatusCode::from_u16(u16::try_from(code).ok()?)
+        .ok()
         .filter(|status| status.is_client_error() || status.is_server_error())
-        .map(anthropic_error_type)
+}
+
+/// Anthropic `error` type for an error the backend reported after the stream started: from
+/// the first HTTP error status in the error's `code` or `status`, then in the payload's around
+/// it; otherwise the error's `type` if that is an Anthropic error type; otherwise `api_error`.
+fn stream_error_type(error: &Value, payload: &Value) -> &'static str {
+    let status = [error, payload]
+        .into_iter()
+        .flat_map(|value| ["code", "status"].map(|key| value.get(key)))
+        .flatten()
+        .find_map(error_status);
+    if let Some(status) = status {
+        return anthropic_error_type(status);
+    }
+    error
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|error_type| {
+            ANTHROPIC_ERROR_TYPES
+                .into_iter()
+                .find(|known| *known == error_type)
+        })
         .unwrap_or("api_error")
 }
 
 /// Message for an error the backend reported after the stream started: the error string
-/// itself, or the error object's `message` (then `type`).
+/// itself, or the error object's first non-empty `message` or `type`.
 fn stream_error_message(error: &Value) -> String {
-    if let Some(message) = error.as_str() {
-        return message.to_string();
+    let message = match error.as_str() {
+        Some(message) => Some(message),
+        None => ["message", "type"].into_iter().find_map(|key| {
+            error
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|m| !m.trim().is_empty())
+        }),
+    };
+    match message.filter(|message| !message.trim().is_empty()) {
+        Some(message) => message.to_string(),
+        None if !error.is_null() && !error.is_string() => {
+            serde_json::to_string(error).unwrap_or_else(|_| "Unknown backend error".into())
+        }
+        None => "Unknown backend error".into(),
     }
-    error
-        .get("message")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| serde_json::to_string(error).unwrap_or_else(|_| "Unknown error".into()))
 }
 
 /// Send an Anthropic `error` event, which ends the stream (as from the Anthropic API, no
@@ -740,10 +785,11 @@ fn reported_error(payload: &Value) -> &Value {
 async fn emit_backend_error(
     tx: &tokio::sync::mpsc::Sender<Event>,
     error: &Value,
+    payload: &Value,
 ) -> StreamPayloadOutcome {
     let message = stream_error_message(error);
     log::warn!("⚠️  Backend returned error: {}", message);
-    if emit_stream_error(tx, stream_error_type(error), &message).await {
+    if emit_stream_error(tx, stream_error_type(error, payload), &message).await {
         StreamPayloadOutcome::FatalError
     } else {
         StreamPayloadOutcome::ClientDisconnected
@@ -790,7 +836,7 @@ async fn process_backend_sse_event(
     if event.event.as_deref() == Some("error") {
         let payload: Value =
             serde_json::from_str(data).unwrap_or_else(|_| Value::String(data.to_string()));
-        return emit_backend_error(tx, reported_error(&payload)).await;
+        return emit_backend_error(tx, reported_error(&payload), &payload).await;
     }
 
     if data == "[DONE]" {
@@ -809,7 +855,7 @@ async fn process_backend_sse_event(
 
             if let Ok(value) = json_value {
                 if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-                    return emit_backend_error(tx, error).await;
+                    return emit_backend_error(tx, error, &value).await;
                 }
 
                 if value.is_object() {
@@ -835,7 +881,7 @@ async fn process_backend_sse_event(
     // An `error` field, or an error object without one (`"object": "error"`, as from vLLM).
     if chunk.error.is_some() || chunk.object.as_deref() == Some("error") {
         let payload: Value = serde_json::from_str(data).unwrap_or_default();
-        return emit_backend_error(tx, reported_error(&payload)).await;
+        return emit_backend_error(tx, reported_error(&payload), &payload).await;
     }
 
     // With include_usage the usage arrives in a final chunk with empty choices.
@@ -886,7 +932,7 @@ async fn process_backend_sse_event(
 
     if failed {
         let error = json!("The backend stopped generating because of an error.");
-        return emit_backend_error(tx, &error).await;
+        return emit_backend_error(tx, &error, &Value::Null).await;
     }
 
     StreamPayloadOutcome::Continue
@@ -2908,6 +2954,78 @@ mod tests {
         assert!(streamed
             .trim_end()
             .ends_with("data: {\"type\":\"message_stop\"}"));
+    }
+
+    #[tokio::test]
+    async fn test_midstream_error_type_comes_from_code_status_or_anthropic_type() {
+        for (payload, error_type) in [
+            (
+                json!({ "error": { "message": "m", "code": "rate_limit_exceeded", "status": 429 } }),
+                "rate_limit_error",
+            ),
+            (
+                json!({ "error": { "message": "m", "code": Value::Null, "status": 503 } }),
+                "overloaded_error",
+            ),
+            (
+                json!({ "error": { "message": "m", "code": 529 } }),
+                "overloaded_error",
+            ),
+            (
+                json!({ "error": { "message": "m", "code": 409 } }),
+                "conflict_error",
+            ),
+            (
+                json!({ "error": { "message": "m", "code": "503" } }),
+                "overloaded_error",
+            ),
+            (
+                json!({ "error": { "message": "m", "type": "invalid_request_error" } }),
+                "invalid_request_error",
+            ),
+            (json!({ "error": "m", "code": 503 }), "overloaded_error"),
+            (
+                json!({ "error": { "message": "m", "type": "server_error" } }),
+                "api_error",
+            ),
+        ] {
+            let body = first_text_chunk() + &format!("data: {payload}\n\n");
+
+            let error = final_error_event(&stream_with_backend_body(body).await);
+
+            assert_eq!(error["error"]["type"], error_type, "{payload}");
+            assert_eq!(error["error"]["message"], "m", "{payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_midstream_error_message_skips_empty_fields() {
+        for (payload, message) in [
+            (
+                json!({ "error": { "message": Value::Null, "type": "server_error" } }),
+                "server_error",
+            ),
+            (
+                json!({ "error": { "message": "", "type": "overloaded_error" } }),
+                "overloaded_error",
+            ),
+            (json!({ "error": "" }), "Unknown backend error"),
+        ] {
+            let body = first_text_chunk() + &format!("data: {payload}\n\n");
+
+            let error = final_error_event(&stream_with_backend_body(body).await);
+
+            assert_eq!(error["error"]["message"], message, "{payload}");
+        }
+    }
+
+    #[test]
+    fn test_anthropic_error_type_maps_409_and_529() {
+        assert_eq!(anthropic_error_type(StatusCode::CONFLICT), "conflict_error");
+        assert_eq!(
+            anthropic_error_type(StatusCode::from_u16(529).unwrap()),
+            "overloaded_error"
+        );
     }
 
     #[test]
