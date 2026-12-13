@@ -8,7 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.16] - 2026-12-13
 
 ### Fixed
-- **Errors after the stream starts are `error` events** - A backend error during a stream (an `{"error": ...}` chunk, an `event: error`, or a bare JSON error object at the end of the stream) was written as an assistant text block, and the message still ended with `message_delta` and `message_stop`. It is now an Anthropic `event: error` with `{"type":"error","error":{"type","message"}}`, and the stream ends there, as from the Anthropic API. The error type comes from the error's `code` or `status` (503 is `overloaded_error`), otherwise `api_error`. A backend connection that fails mid-stream is reported the same way, instead of ending as a normal reply.
+- **Errors after the stream starts are `error` events** - A backend error during a stream (an `{"error": ...}` chunk, an `event: error`, or a bare JSON error object at the end of the stream) was written as an assistant text block, and the message still ended with `message_delta` and `message_stop`. It is now an Anthropic `event: error` with `{"type":"error","error":{"type","message"}}`, and the stream ends there, as from the Anthropic API. The error type comes from the first HTTP error status in the error's `code` or `status` (503 and 529 are `overloaded_error`), then from an Anthropic error type in its `type`, otherwise `api_error`. A backend connection that fails mid-stream is reported the same way, instead of ending as a normal reply.
+- **More failures are detected** - An `event: error` with any payload, an error object without an `error` field (`"object": "error"`), a bare JSON error line with a line ending, `finish_reason: "error"`, and a stream that ends without `[DONE]` or a finish reason are reported as errors instead of ending with `end_turn`. A non-streaming response with `finish_reason: "error"` returns a 502 `api_error`.
+- **Backend timeouts end the stream** - After a backend timeout mid-stream the streaming task kept polling the timed-out body and the client's stream never ended. The client's stream now ends after the error event, and also ends before the proxy reads the rest of a finished backend response.
+- **409** maps to `conflict_error`, and **529** to `overloaded_error`.
 
 ## [0.1.15] - 2026-12-11
 
