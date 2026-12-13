@@ -377,8 +377,8 @@ curl http://localhost:8080/health
 ```
 
 **Circuit Breaker:**
-1. Stop backend → proxy opens circuit after 5 failures
-2. Requests return `503 backend_unavailable_circuit_open`
+1. Stop backend → proxy opens circuit after 5 failures (connection errors and 5xx answers; client errors such as 401, 404 or 429 don't count, and a disabled breaker never opens)
+2. Requests return 503 with an Anthropic `overloaded_error`
 3. After 30s, circuit attempts recovery
 
 **Request Limits:**

@@ -38,12 +38,8 @@ impl SseEventParser {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
 
-        loop {
-            // Find next newline
-            let Some(pos) = self.buf.iter().position(|&b| b == b'\n') else {
-                break;
-            };
-
+        // Find next newline
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             // Take the line including the newline
             let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
 

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-11
+
+### Fixed
+- **Errors use the Anthropic format and status** - Failures before the stream starts (bad or missing key, unknown model, balance, rate limits, backend errors, validation) now return the HTTP status with `{"type":"error","error":{...}}` for streaming requests too, instead of HTTP 200 with the error as assistant text or a plain-text body. An unknown model is a 404 `not_found_error` whose message lists the available models. 402 maps to `billing_error` and 504 to `timeout_error`.
+- **`x-api-key`** - A key sent only as `x-api-key` is now forwarded to the backend as `Authorization: Bearer`; the client's `authorization` and `x-api-key` headers are no longer copied as is.
+- **Health while serving** - Only connection errors and 5xx answers count towards the circuit breaker, and a disabled breaker never opens, so `/health` no longer reports `unhealthy` after a run of client errors.
+- **Streamed usage** - Streaming requests ask the backend for `stream_options.include_usage`, and usage in the final chunk with empty `choices` is read, so `message_delta` reports the backend's output tokens.
+
 ## [0.1.10] - 2025-11-19
 
 ### Changed

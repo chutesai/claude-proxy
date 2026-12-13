@@ -50,6 +50,10 @@ impl CircuitBreakerState {
     }
 
     pub fn record_failure(&mut self) {
+        // A disabled breaker never opens, so /health doesn't report it open.
+        if !self.enabled {
+            return;
+        }
         self.consecutive_failures += 1;
         self.last_failure_time = Some(SystemTime::now());
         if self.consecutive_failures >= CIRCUIT_BREAKER_FAILURE_THRESHOLD {
@@ -122,6 +126,17 @@ mod tests {
             breaker.consecutive_failures,
             CIRCUIT_BREAKER_FAILURE_THRESHOLD
         );
+    }
+
+    #[test]
+    fn test_disabled_circuit_breaker_never_opens() {
+        let mut breaker = CircuitBreakerState::new(false);
+        for _ in 0..(CIRCUIT_BREAKER_FAILURE_THRESHOLD * 2) {
+            breaker.record_failure();
+        }
+
+        assert!(!breaker.is_open);
+        assert_eq!(breaker.consecutive_failures, 0);
     }
 
     #[test]

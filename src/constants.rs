@@ -46,14 +46,6 @@ pub const CHARS_PER_TOKEN: usize = 4;
 pub const CIRCUIT_BREAKER_FAILURE_THRESHOLD: u32 = 5;
 
 // ============================================================================
-// SSE Streaming Configuration
-// ============================================================================
-
-/// SSE channel buffer size for tokio mpsc
-/// Balances memory usage with streaming performance
-pub const SSE_CHANNEL_BUFFER_SIZE: usize = 64;
-
-// ============================================================================
 // Model Configuration
 // ============================================================================
 
